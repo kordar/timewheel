@@ -338,13 +338,23 @@ table := store.ShardTable("order:1001") // e.g. timewheel_task_7
 | `WithErrorHandler` | 忽略 | 持久化错误回调 |
 | `WithPersistTimeout` | `3s` | 单次持久化操作超时 |
 
+## 稳定性（v0.1）
+
+当前为 **0.x 早期发布**，适合：
+
+- 单进程内存调度（短延迟、幂等回调）
+- 可选 Redis/GORM 持久化作为**尽力恢复**，需保证同一前缀/表组仅一个写者
+
+尚不承诺：多副本 HA、持久化 SLA、精确外层长延迟上界、Stop 时回调排空。
+
 ## 注意事项
 
 1. **精度**：触发精度为基础刻度（`WithInterval`），`SetAt` 的绝对时间点会对齐到下一个刻度。
-2. **回调并发**：回调在独立 goroutine 中执行，高吞吐场景请在业务侧做限流/排队。
+2. **回调并发**：回调在独立 goroutine 中执行，高吞吐场景请在业务侧做限流/排队；`Stop` 不等待进行中的回调结束。
 3. **单实例调度**：同一任务的调度发生在单个 `TimeWheel` 实例内；多实例部署时请确保同一批任务（同一前缀/同一组分表）只由一个实例调度，否则会重复触发。
 4. **周期不补发**：休眠/重启错过的周期次数不补发，恢复后快进到下一个未来时间点。
-5. **兼容性**：`NewTimeWheel(interval, slots, callback)` + `Set/Delete/Move/FlushAll/Stop` 保持与 nzai/timewheel 相同的语义，可作为直接替换（新增方法签名返回 `error`）。
+5. **持久化**：异步落库失败仅经 `WithErrorHandler` 上报（默认忽略），无内置重试；一次性任务崩溃后恢复可能再触发一次（at-least-once）。
+6. **兼容性**：`NewTimeWheel(interval, slots, callback)` + `Set/Delete/Move/FlushAll/Stop` 保持与 nzai/timewheel 相同的语义，可作为直接替换（新增方法签名返回 `error`）。
 
 ## 致谢
 

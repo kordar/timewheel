@@ -17,7 +17,8 @@ var (
 	errZeroTime     = errors.New("timewheel: zero time")
 	errBadInterval  = errors.New("timewheel: interval must be positive")
 	errBadCount     = errors.New("timewheel: count must not be negative")
-	errTaskNotFound = errors.New("timewheel: task not found")
+	// ErrTaskNotFound 表示指定 key 的任务不存在（Move/MoveAt）。
+	ErrTaskNotFound = errors.New("timewheel: task not found")
 )
 
 // TimeWheel 是并发安全的层级时间轮调度器。
@@ -211,16 +212,17 @@ func (tw *TimeWheel) MoveAt(key string, at time.Time) error {
 }
 
 func (tw *TimeWheel) move(key string, deadline time.Time) error {
-	if tw.stopped.Load() {
-		return ErrStopped
-	}
 	if !deadline.After(time.Now()) {
 		// 已过期：立即触发并移除
 		tw.mu.Lock()
+		if tw.stopped.Load() {
+			tw.mu.Unlock()
+			return ErrStopped
+		}
 		entry, ok := tw.keyMap[key]
 		if !ok {
 			tw.mu.Unlock()
-			return fmt.Errorf("%w: %q", errTaskNotFound, key)
+			return fmt.Errorf("%w: %q", ErrTaskNotFound, key)
 		}
 		tw.removeEntryLocked(key)
 		tw.mu.Unlock()
@@ -230,9 +232,12 @@ func (tw *TimeWheel) move(key string, deadline time.Time) error {
 	}
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
+	if tw.stopped.Load() {
+		return ErrStopped
+	}
 	entry, ok := tw.keyMap[key]
 	if !ok {
-		return fmt.Errorf("%w: %q", errTaskNotFound, key)
+		return fmt.Errorf("%w: %q", ErrTaskNotFound, key)
 	}
 	task := entry.task
 	tw.removeEntryLocked(key)
@@ -247,10 +252,11 @@ func (tw *TimeWheel) move(key string, deadline time.Time) error {
 
 // Remove 移除任务，任务不存在时不报错。
 func (tw *TimeWheel) Remove(key string) error {
+	tw.mu.Lock()
 	if tw.stopped.Load() {
+		tw.mu.Unlock()
 		return ErrStopped
 	}
-	tw.mu.Lock()
 	tw.removeEntryLocked(key)
 	tw.mu.Unlock()
 	tw.persistRemove(key)
@@ -379,27 +385,27 @@ func (tw *TimeWheel) Recover(ctx context.Context) {
 
 // schedule 将任务放入时间轮（upsert 语义）并持久化。
 func (tw *TimeWheel) schedule(task *Task) error {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
 	if tw.stopped.Load() {
 		return ErrStopped
 	}
-	tw.mu.Lock()
 	tw.removeEntryLocked(task.Key)
 	entry := &taskEntry{task: task}
 	tw.placeLocked(entry, task.Deadline.Sub(time.Now()))
 	tw.keyMap[task.Key] = entry
 	tw.persistSave(task)
-	tw.mu.Unlock()
 	return nil
 }
 
 // prepareReplace 处理 Set(key, value, <=0) 场景：移除旧任务（若存在）。
 func (tw *TimeWheel) prepareReplace(key string) error {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
 	if tw.stopped.Load() {
 		return ErrStopped
 	}
-	tw.mu.Lock()
 	tw.removeEntryLocked(key)
-	tw.mu.Unlock()
 	return nil
 }
 
