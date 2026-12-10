@@ -286,6 +286,64 @@ func (tw *TimeWheel) Len() int {
 	return len(tw.keyMap)
 }
 
+// Keys 返回当前内存中全部任务 key（无序）。
+func (tw *TimeWheel) Keys() []string {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+	keys := make([]string, 0, len(tw.keyMap))
+	for key := range tw.keyMap {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// Range 遍历内存任务快照。fn 返回 false 时提前结束。
+// 回调期间不持有时间轮锁；拿到的是调用瞬间的 Clone 快照。
+func (tw *TimeWheel) Range(fn func(task Task) bool) {
+	if fn == nil {
+		return
+	}
+	tw.mu.Lock()
+	tasks := make([]Task, 0, len(tw.keyMap))
+	for _, entry := range tw.keyMap {
+		tasks = append(tasks, *entry.task)
+	}
+	tw.mu.Unlock()
+	for _, task := range tasks {
+		if !fn(task) {
+			return
+		}
+	}
+}
+
+// Stats 返回运行时快照（监控用）。
+func (tw *TimeWheel) Stats() Stats {
+	tw.mu.Lock()
+	taskCount := len(tw.keyMap)
+	tw.mu.Unlock()
+	queueLen, queueCap := 0, 0
+	if tw.persistCh != nil {
+		queueLen = len(tw.persistCh)
+		queueCap = cap(tw.persistCh)
+	}
+	return Stats{
+		TaskCount:       taskCount,
+		PersistQueueLen: queueLen,
+		PersistQueueCap: queueCap,
+		HasStore:        tw.store != nil,
+		Stopped:         tw.stopped.Load(),
+		Interval:        tw.baseInterval,
+		Slots:           tw.slotsPerLayer,
+		Layers:          tw.layersCount,
+	}
+}
+
+// Store 返回已配置的持久化后端（可能为 nil）。只应用于只读审计；
+// 写操作必须走 Set/Move/Remove，以保证内存轮与 Store 同步。
+func (tw *TimeWheel) Store() Store {
+	return tw.store
+}
+
 // FlushAll 清空所有任务（同时从持久化后端移除）。
 func (tw *TimeWheel) FlushAll() {
 	tw.mu.Lock()

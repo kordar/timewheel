@@ -1,6 +1,9 @@
 package timewheel
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Store 是可插拔的持久化接口。实现方负责任务数据的存取与隔离：
 //
@@ -19,10 +22,34 @@ type Store interface {
 	Load(ctx context.Context) ([]*Task, error)
 }
 
+// QueryFilter 描述 Store 只读查询条件（管理面用）。
+// 写操作仍应走 TimeWheel.Set/Move/Remove，禁止只改 Store。
+type QueryFilter struct {
+	Prefix       string
+	KeyContains  string
+	DeadlineFrom time.Time
+	DeadlineTo   time.Time
+	Offset       int
+	Limit        int // 0 表示默认 50；上限由实现方裁剪
+}
+
+// QueryResult 是 Query 的分页结果。
+type QueryResult struct {
+	Tasks []*Task
+	Total int // 匹配总数；无法廉价计数时可为 -1
+}
+
+// Querier 是可选的 Store 查询能力（admin 监控 / 审计对照）。
+type Querier interface {
+	Get(ctx context.Context, key string) (*Task, bool, error)
+	Query(ctx context.Context, filter QueryFilter) (QueryResult, error)
+}
+
 // NoopStore 是不落盘的空实现，也是不配置 Store 时的默认行为。
 type NoopStore struct{}
 
 var _ Store = NoopStore{}
+var _ Querier = NoopStore{}
 
 // Save 什么都不做。
 func (NoopStore) Save(context.Context, *Task) error { return nil }
@@ -32,3 +59,25 @@ func (NoopStore) Remove(context.Context, string) error { return nil }
 
 // Load 返回空列表。
 func (NoopStore) Load(context.Context) ([]*Task, error) { return nil, nil }
+
+// Get 始终未命中。
+func (NoopStore) Get(context.Context, string) (*Task, bool, error) { return nil, false, nil }
+
+// Query 返回空结果。
+func (NoopStore) Query(context.Context, QueryFilter) (QueryResult, error) {
+	return QueryResult{Tasks: nil, Total: 0}, nil
+}
+
+// NormalizeQueryLimit 将 Limit 规范到 [1, max]。
+func NormalizeQueryLimit(limit, max int) int {
+	if max <= 0 {
+		max = 500
+	}
+	if limit <= 0 {
+		return 50
+	}
+	if limit > max {
+		return max
+	}
+	return limit
+}

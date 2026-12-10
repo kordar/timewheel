@@ -105,6 +105,12 @@ _ = tw.MoveAt("task", time.Now().Add(2*time.Hour))       // 绝对时间点
 _ = tw.Remove("task")     // 移除（含持久化后端）
 tw.Delete("task")         // 兼容 nzai/timewheel 的别名，忽略错误
 
+// 监控只读
+_ = tw.Keys()
+tw.Range(func(task timewheel.Task) bool { return true })
+stats := tw.Stats() // TaskCount / PersistQueueLen / HasStore ...
+_ = tw.Store()      // 只读审计；写操作仍须走 Set/Move/Remove
+
 task, ok := tw.Get("task") // 查询任务快照
 n := tw.Len()              // 当前任务数
 
@@ -234,6 +240,12 @@ type Store interface {
     Save(ctx context.Context, task *Task) error   // upsert
     Remove(ctx context.Context, key string) error
     Load(ctx context.Context) ([]*Task, error)    // 启动恢复时调用
+}
+
+// 可选查询面（管理/审计）：redis / gorm 实现
+type Querier interface {
+    Get(ctx context.Context, key string) (*Task, bool, error)
+    Query(ctx context.Context, filter QueryFilter) (QueryResult, error)
 }
 ```
 
