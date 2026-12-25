@@ -72,3 +72,11 @@ func WithPersistTimeout(d time.Duration) Option {
 		}
 	}
 }
+
+// WithAutoStart 控制 New 是否立即启动调度。默认 true。
+// 集群 standby 可先 New(WithAutoStart(false))，拿到领导权后再 Start。
+func WithAutoStart(autoStart bool) Option {
+	return func(tw *TimeWheel) {
+		tw.autoStart = autoStart
+	}
+}

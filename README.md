@@ -121,9 +121,11 @@ tw.FlushAll()              // 清空全部任务（含持久化后端）
 
 ```go
 tw.Stop() // 幂等，可并发安全调用；停止前排空持久化队列
+tw.Pause() // 暂停调度，可再次 Start；用于集群主备切换
+tw.Start() // WithAutoStart(false) 或 Pause 之后启动 / 恢复
 ```
 
-停止后新增任务返回 `timewheel.ErrStopped`，内存中未触发的任务被丢弃（持久化后端中的记录保留，供下次启动恢复）。
+停止后新增任务返回 `timewheel.ErrStopped`，内存中未触发的任务被丢弃（持久化后端中的记录保留，供下次启动恢复）。`New` 默认立即启动；`WithAutoStart(false)` 只构造不调度。
 
 ### 7. 回调（Callback）
 

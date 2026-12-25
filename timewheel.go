@@ -13,10 +13,10 @@ import (
 var ErrStopped = errors.New("timewheel: stopped")
 
 var (
-	errEmptyKey     = errors.New("timewheel: empty key")
-	errZeroTime     = errors.New("timewheel: zero time")
-	errBadInterval  = errors.New("timewheel: interval must be positive")
-	errBadCount     = errors.New("timewheel: count must not be negative")
+	errEmptyKey    = errors.New("timewheel: empty key")
+	errZeroTime    = errors.New("timewheel: zero time")
+	errBadInterval = errors.New("timewheel: interval must be positive")
+	errBadCount    = errors.New("timewheel: count must not be negative")
 	// ErrTaskNotFound 表示指定 key 的任务不存在（Move/MoveAt）。
 	ErrTaskNotFound = errors.New("timewheel: task not found")
 )
@@ -38,6 +38,8 @@ type TimeWheel struct {
 	persistCh    chan persistOp
 	persistLock  sync.Mutex // 保护 persistCh 的发送/关闭
 	stopped      atomic.Bool
+	running      atomic.Bool
+	autoStart    bool
 
 	// 具名回调注册表，配合 Callback/CallbackValue/Dispatch 使用
 	cbMu      sync.RWMutex
@@ -45,11 +47,11 @@ type TimeWheel struct {
 
 	persistTimeout time.Duration
 
-	ticker   *time.Ticker
-	quit     chan struct{}
-	wg       sync.WaitGroup // ticker/run
+	ticker    *time.Ticker
+	quit      chan struct{}
+	wg        sync.WaitGroup // ticker/run
 	persistWG sync.WaitGroup
-	lastTick time.Time
+	lastTick  time.Time
 }
 
 type layer struct {
@@ -78,6 +80,7 @@ func New(opts ...Option) *TimeWheel {
 		errorHandler:   func(error) {},
 		quit:           make(chan struct{}),
 		lastTick:       time.Now(),
+		autoStart:      true,
 	}
 	for _, opt := range opts {
 		opt(tw)
@@ -91,12 +94,62 @@ func New(opts ...Option) *TimeWheel {
 		tw.persistCh = make(chan persistOp, defaultPersistQueueSize)
 		tw.persistWG.Add(1)
 		go tw.runPersist()
+	}
+	if tw.autoStart {
+		_ = tw.Start()
+	}
+	return tw
+}
+
+// Start 启动调度。已在运行时为 no-op；Stop 之后不可再 Start。
+// 配置 Store 时会先 Recover。
+func (tw *TimeWheel) Start() error {
+	if tw.stopped.Load() {
+		return ErrStopped
+	}
+	if !tw.running.CompareAndSwap(false, true) {
+		return nil
+	}
+	if tw.store != nil {
 		tw.Recover(context.Background())
 	}
+	tw.quit = make(chan struct{})
 	tw.ticker = time.NewTicker(tw.baseInterval)
+	tw.lastTick = time.Now()
 	tw.wg.Add(1)
 	go tw.run()
-	return tw
+	return nil
+}
+
+// Running 表示调度循环是否在跑。Pause/Stop 后为 false。
+func (tw *TimeWheel) Running() bool {
+	return tw.running.Load() && !tw.stopped.Load()
+}
+
+// Pause 暂停调度，保留持久化后端。可再次 Start 做主备切换。
+// 内存中未触发的任务被丢弃，Store 中的记录保留。
+func (tw *TimeWheel) Pause() {
+	if tw.stopped.Load() {
+		return
+	}
+	tw.pauseLocked()
+}
+
+func (tw *TimeWheel) pauseLocked() {
+	if !tw.running.CompareAndSwap(true, false) {
+		return
+	}
+	close(tw.quit)
+	tw.wg.Wait()
+	tw.persistFlush()
+	tw.mu.Lock()
+	tw.keyMap = make(map[string]*taskEntry)
+	for _, l := range tw.layers {
+		for i := range l.buckets {
+			l.buckets[i] = make(map[string]*taskEntry)
+		}
+	}
+	tw.mu.Unlock()
 }
 
 // NewTimeWheel 兼容 nzai/timewheel 的构造方式：指定基础刻度、每层槽位数与触发回调。
@@ -215,7 +268,7 @@ func (tw *TimeWheel) move(key string, deadline time.Time) error {
 	if !deadline.After(time.Now()) {
 		// 已过期：立即触发并移除
 		tw.mu.Lock()
-		if tw.stopped.Load() {
+		if tw.notRunnable() {
 			tw.mu.Unlock()
 			return ErrStopped
 		}
@@ -232,7 +285,7 @@ func (tw *TimeWheel) move(key string, deadline time.Time) error {
 	}
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
-	if tw.stopped.Load() {
+	if tw.notRunnable() {
 		return ErrStopped
 	}
 	entry, ok := tw.keyMap[key]
@@ -253,7 +306,7 @@ func (tw *TimeWheel) move(key string, deadline time.Time) error {
 // Remove 移除任务，任务不存在时不报错。
 func (tw *TimeWheel) Remove(key string) error {
 	tw.mu.Lock()
-	if tw.stopped.Load() {
+	if tw.notRunnable() {
 		tw.mu.Unlock()
 		return ErrStopped
 	}
@@ -331,7 +384,7 @@ func (tw *TimeWheel) Stats() Stats {
 		PersistQueueLen: queueLen,
 		PersistQueueCap: queueCap,
 		HasStore:        tw.store != nil,
-		Stopped:         tw.stopped.Load(),
+		Stopped:         tw.stopped.Load() || !tw.running.Load(),
 		Interval:        tw.baseInterval,
 		Slots:           tw.slotsPerLayer,
 		Layers:          tw.layersCount,
@@ -369,23 +422,13 @@ func (tw *TimeWheel) Stop() {
 	if !tw.stopped.CompareAndSwap(false, true) {
 		return
 	}
-	close(tw.quit)
-	tw.wg.Wait() // 等 run 退出，不再产生新的触发
+	tw.pauseLocked()
 	if tw.persistCh != nil {
 		tw.persistLock.Lock()
 		close(tw.persistCh)
 		tw.persistLock.Unlock()
 		tw.persistWG.Wait() // 等 persist worker 排空退出
 	}
-	// 丢弃内存中未触发的任务（持久化后端保留，供下次启动恢复）
-	tw.mu.Lock()
-	tw.keyMap = make(map[string]*taskEntry)
-	for _, l := range tw.layers {
-		for i := range l.buckets {
-			l.buckets[i] = make(map[string]*taskEntry)
-		}
-	}
-	tw.mu.Unlock()
 }
 
 // Recover 从持久化后端恢复任务（配置 Store 后 New 时自动调用）。
@@ -445,7 +488,7 @@ func (tw *TimeWheel) Recover(ctx context.Context) {
 func (tw *TimeWheel) schedule(task *Task) error {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
-	if tw.stopped.Load() {
+	if tw.notRunnable() {
 		return ErrStopped
 	}
 	tw.removeEntryLocked(task.Key)
@@ -460,11 +503,15 @@ func (tw *TimeWheel) schedule(task *Task) error {
 func (tw *TimeWheel) prepareReplace(key string) error {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
-	if tw.stopped.Load() {
+	if tw.notRunnable() {
 		return ErrStopped
 	}
 	tw.removeEntryLocked(key)
 	return nil
+}
+
+func (tw *TimeWheel) notRunnable() bool {
+	return tw.stopped.Load() || !tw.running.Load()
 }
 
 func (tw *TimeWheel) invoke(key string, value any) {

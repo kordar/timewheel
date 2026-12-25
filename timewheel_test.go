@@ -305,6 +305,39 @@ func TestStopIdempotent(t *testing.T) {
 	}
 }
 
+func TestPauseThenStartRecoversFromStore(t *testing.T) {
+	store := newFakeStore()
+	tw := timewheel.New(
+		timewheel.WithInterval(10*time.Millisecond),
+		timewheel.WithSlots(60),
+		timewheel.WithStore(store),
+		timewheel.WithAutoStart(false),
+	)
+	defer tw.Stop()
+	if tw.Running() {
+		t.Fatal("idle wheel should not run before Start")
+	}
+	if err := tw.Set("later", 1, time.Hour); !errors.Is(err, timewheel.ErrStopped) {
+		t.Fatalf("idle Set should fail, got %v", err)
+	}
+	if err := tw.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Set("later", 1, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	tw.Pause()
+	if tw.Running() || tw.Len() != 0 {
+		t.Fatalf("pause should drop memory tasks, running=%v len=%d", tw.Running(), tw.Len())
+	}
+	if err := tw.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if tw.Len() != 1 {
+		t.Fatalf("restart should recover store task, len=%d", tw.Len())
+	}
+}
+
 func TestRecover(t *testing.T) {
 	store := newFakeStore()
 	now := time.Now()

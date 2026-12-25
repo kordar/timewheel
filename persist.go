@@ -15,6 +15,7 @@ const (
 type persistOp struct {
 	remove bool
 	task   *Task
+	done   chan struct{}
 }
 
 // enqueue 以非阻塞方式将操作放入持久化队列。
@@ -49,11 +50,31 @@ func (tw *TimeWheel) persistRemove(key string) {
 	tw.enqueue(persistOp{remove: true, task: &Task{Key: key}})
 }
 
+// persistFlush 等待已入队的持久化操作写完。Pause 后 Start/Recover 依赖 Store 里仍有任务。
+func (tw *TimeWheel) persistFlush() {
+	if tw.store == nil || tw.persistCh == nil {
+		return
+	}
+	done := make(chan struct{})
+	tw.persistLock.Lock()
+	if tw.stopped.Load() {
+		tw.persistLock.Unlock()
+		return
+	}
+	tw.persistCh <- persistOp{done: done}
+	tw.persistLock.Unlock()
+	<-done
+}
+
 // runPersist 是持久化 worker：串行消费队列，将任务写入 Store。
 // Stop 时由 Close 逻辑关闭 persistCh，worker 排空队列后退出。
 func (tw *TimeWheel) runPersist() {
 	defer tw.persistWG.Done()
 	for op := range tw.persistCh {
+		if op.done != nil {
+			close(op.done)
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), tw.persistTimeout)
 		var err error
 		if op.remove {
@@ -71,6 +92,9 @@ func (tw *TimeWheel) runPersist() {
 func opLabel(op persistOp) string {
 	if op.remove {
 		return "remove"
+	}
+	if op.done != nil {
+		return "flush"
 	}
 	return "save"
 }
